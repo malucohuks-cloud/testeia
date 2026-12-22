@@ -36,6 +36,21 @@ def extrair_botoes(msg):
     return resultado
 
 
+def extrair_teclado(msg):
+    """Textos dos botões de TECLADO (reply keyboard).
+    Nesses, "clicar" equivale a ENVIAR o texto como mensagem.
+    Ex.: botão 'BLACK' -> o cliente manda a palavra 'BLACK' pro bot.
+    """
+    resultado = []
+    if msg is None or not getattr(msg, "buttons", None):
+        return resultado
+    for linha in msg.buttons:
+        for b in linha:
+            if getattr(b, "data", None) is None and getattr(b, "text", None):
+                resultado.append(b.text)
+    return resultado
+
+
 def resumo(msg):
     """Retrato de uma mensagem do bot para os logs."""
     if msg is None:
@@ -43,6 +58,7 @@ def resumo(msg):
     return {
         "texto": (msg.text or "")[:800],
         "botoes": extrair_botoes(msg),
+        "teclado": extrair_teclado(msg),
     }
 
 
@@ -105,6 +121,51 @@ async def recon(client, bot):
         iniciais = [m for m in recentes if m.id > enviado.id]
 
     log["menu_inicial"] = [resumo(m) for m in iniciais]
+
+    # Botões de teclado: o clique real = ENVIAR o texto. Muitos bots de
+    # loja usam esse formato (ex.: botão 'BLACK'). Enviamos cada texto
+    # como sonda e registramos o que o bot responde, até a profundidade 2.
+    sondas_fixas = [
+        "BLACK", "Black", "black", "produtos", "Produtos",
+        "saldo", "Saldo", "/saldo", "Comprar", "comprar",
+        "/pix", "/help", "/restart",
+    ]
+    vistos_texto = set()
+
+    async def sondar(texto, origem):
+        nonlocal cliques
+        if texto in vistos_texto or cliques >= CLIQUES_MAXIMOS:
+            return []
+        vistos_texto.add(texto)
+        cliques += 1
+        print(f"[recon] sonda {cliques}/{CLIQUES_MAXIMOS}: enviar {texto!r} ({origem})")
+        env = await client.send_message(bot, texto)
+        await asyncio.sleep(ESPERA_SEGUNDOS)
+        recentes = await client.get_messages(bot, limit=10)
+        novas = [m for m in recentes if m.id > env.id]
+        registro = {
+            "acao": [texto],
+            "tipo": "teclado/sonda",
+            "respostas": [resumo(m) for m in novas],
+            "erro": None,
+        }
+        log["acoes"].append(registro)
+        return novas
+
+    # Nível 1: textos que aparecem no teclado do menu inicial.
+    textos_n1 = []
+    for m in iniciais:
+        for t in extrair_teclado(m):
+            if t not in textos_n1:
+                textos_n1.append(t)
+    for t in textos_n1 + sondas_fixas:
+        novas = await sondar(t, "menu inicial")
+        # Nível 2: teclados que surgiram como resposta.
+        for m in novas:
+            for t2 in extrair_teclado(m):
+                if t2 not in vistos_texto:
+                    await sondar(t2, "resposta da sonda anterior")
+
     for m in iniciais:
         await explorar(m, ["/start"], 1)
     log["cliques_totais"] = cliques

@@ -15,4 +15,6 @@ LOG_DIR = "logs"
 ENTREGAS_DIR = "entregas"
 
 # Segundos de espera por resposta do bot após cada ação.
-ESPERA_SEGUNDOS = 6
+# Bots lentos/dados sob carga podem responder depois de 6s e o toolkit
+# anotaria "nada" na frente de uma resposta que estava a caminho.
+ESPERA_SEGUNDOS = 20

@@ -1,88 +1,62 @@
 """
-Passo 5 do fluxo: vigia e arquiva tudo que o bot mandar para voce.
+Vigilância (usado pelo auto.py; também roda sozinho).
 
-Uso:  python watch.py
-
-Enquanto ele roda, voce usa seu Telegram normalmente (na conta
-secundaria) e conversa com o bot. O script captura:
-
-  - toda mensagem que o bot enviar (nova ou editada)
-  - texto completo arquivado em entregas/<data-hora>_<id>.txt
-  - log resumido em watch_log.jsonl
-
-Objetivo: se algum dia uma compra for liberada (por saldo real ou por
-qualquer teste dos outros scripts), o "produto" — que hoje e entregue
-como texto normal no Telegram — fica salvo no disco automaticamente,
-sem risco de voce perder o conteudo.
-
-So captura mensagens do BOT ALVO, nao da sua conversa privada.
-
-IMPORTANTE: rode este script sozinho. Duas ferramentas nao podem usar
-a mesma sessao ao mesmo tempo.
+Observa o bot por um tempo e arquiva TODA mensagem nova que ele mandar
+em entregas/ — inclusive o produto, se alguma manipulação passar.
 """
 import asyncio
-import json
 import os
 import time
+from datetime import datetime
 
-from telethon import TelegramClient, events
-
-from config import API_ID, API_HASH, SESSION_NAME, BOT_USERNAME, checar_config
-
-PASTA_ENTREGAS = "entregas"
-ARQUIVO_LOG = "watch_log.jsonl"
+from config import ESPERA_SEGUNDOS, ENTREGAS_DIR
 
 
-def registrar_log(registro):
-    with open(ARQUIVO_LOG, "a", encoding="utf-8") as f:
-        f.write(json.dumps(registro, ensure_ascii=False) + "\n")
+async def vigiar(client, bot, duracao=120):
+    os.makedirs(ENTREGAS_DIR, exist_ok=True)
+    recentes = await client.get_messages(bot, limit=1)
+    ultimo_id = recentes[0].id if recentes else 0
+    entregas = []
+    print(f"[watch] vigiando o bot por {duracao}s... (Ctrl+C para parar)")
 
-
-async def main():
-    checar_config()
-    os.makedirs(PASTA_ENTREGAS, exist_ok=True)
-
-    client = TelegramClient(SESSION_NAME, API_ID, API_HASH, receive_updates=True)
-    await client.start()
-    bot = await client.get_entity(BOT_USERNAME)
-    print(f"Vigiando mensagens de {bot.first_name} ({bot.username})...")
-    print("Use seu Telegram normalmente. Ctrl+C aqui para parar.\n")
-
-    async def capturar(mensagem, tipo):
-        texto = mensagem.message or ""
-        tem_midia = mensagem.media is not None
-        arquivo_txt = None
-        if texto:
-            nome = time.strftime("%Y%m%d_%H%M%S") + f"_{mensagem.id}.txt"
-            caminho = os.path.join(PASTA_ENTREGAS, nome)
+    fim = time.monotonic() + duracao
+    while time.monotonic() < fim:
+        await asyncio.sleep(ESPERA_SEGUNDOS)
+        recentes = await client.get_messages(bot, limit=15)
+        for m in recentes:
+            if m.id <= ultimo_id:
+                continue
+            ultimo_id = m.id
+            nome = f"entrega_{m.id}_{datetime.now():%Y%m%d_%H%M%S}.txt"
+            caminho = os.path.join(ENTREGAS_DIR, nome)
             with open(caminho, "w", encoding="utf-8") as f:
-                f.write(texto)
-            arquivo_txt = caminho
-        registro = {
-            "tipo": tipo,
-            "id": mensagem.id,
-            "quando": mensagem.date.isoformat() if mensagem.date else None,
-            "trecho": texto[:200],
-            "tem_midia": tem_midia,
-            "salvo_em": arquivo_txt,
-        }
-        registrar_log(registro)
-        print(f"[{tipo}] (id {mensagem.id}) texto salvo: {arquivo_txt}")
-        print(f"     trecho: {texto[:120]!r}\n")
+                f.write(m.text or "")
+            reg = {"id": m.id, "arquivo": caminho, "media": None}
+            try:
+                if m.media:
+                    reg["media"] = await client.download_media(m, file=ENTREGAS_DIR)
+            except Exception as e:
+                reg["erro_media"] = f"{type(e).__name__}: {str(e)[:200]}"
+            entregas.append(reg)
+            print(f"[watch] NOVA mensagem do bot: {caminho}")
 
-    @client.on(events.NewMessage(incoming=True, from_users=bot.id))
-    async def nova(event):
-        await capturar(event.message, "mensagem_nova")
-
-    @client.on(events.MessageEdited(incoming=True, from_users=bot.id))
-    async def editada(event):
-        await capturar(event.message, "mensagem_editada")
-
-    await client.run_until_disconnected()
+    with open(os.path.join(ENTREGAS_DIR, "watch_log.json"), "w", encoding="utf-8") as f:
+        json.dump(entregas, f, ensure_ascii=False, indent=2)
+    print(f"[watch] fim: {len(entregas)} mensagens capturadas em {ENTREGAS_DIR}/")
+    return entregas
 
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        print("\nVigia encerrado. Veja watch_log.jsonl e a pasta entregas/.")
+    import json
+    import sys
+    from core import abrir
+
+    async def _main():
+        dur = int(sys.argv[1]) if len(sys.argv) > 1 else 300
+        client, bot = await abrir()
+        try:
+            await vigiar(client, bot, duracao=dur)
+        finally:
+            await client.disconnect()
+
+    asyncio.run(_main())

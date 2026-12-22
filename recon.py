@@ -1,139 +1,116 @@
 """
-Passo 2 do fluxo: mapeia automaticamente o menu do bot.
+Reconhecimento (usado pelo auto.py).
 
-Uso:  python recon.py
+Navega pelos menus do bot CLICANDO de verdade nos botões com a sua
+conta e registra o `callback_data` — o código interno que anda por trás
+de cada botão — junto com o que o bot responde.
 
-O que ele faz:
-  1. Envia /start e lê as ultimas mensagens do bot
-  2. Percorre os botões (nivel 1 e nivel 2), clicando neles
-  3. Registra TUDO em recon_log.json:
-       - caminho percorrido (ex.: /start -> BLACK -> Comprar produto 5)
-       - o callback_data escondido atras de cada botao
-       - o id da mensagem (necessario para o exploit.py)
-       - as respostas do bot (inclusive mensagens editadas)
-
-AVISO: ele VAI clicar em botoes, incluindo "Comprar". Com saldo zero,
-comprar normalmente só responde "saldo insuficiente" — e isso é util:
-a resposta pode revelar o formato do callback de compra.
-Ele também pode abrir QR Codes de Pix — NAO PAGUE NENHUM deles.
-
-Seguranca:
-  - no maximo 2 niveis de click (LIMITE_PROFUNDIDADE abaixo)
-  - nunca clica duas vezes no mesmo botao da mesma mensagem
+Limites de segurança: profundidade 2 de menus e no máximo 25 cliques.
 """
 import asyncio
-import hashlib
 import json
+import os
 
-from telethon.sync import TelegramClient
+from telethon.tl.functions.messages import GetBotCallbackAnswerRequest
 
-from config import API_ID, API_HASH, SESSION_NAME, BOT_USERNAME, checar_config
+from config import LOG_DIR, ESPERA_SEGUNDOS
 
-LIMITE_PROFUNDIDADE = 2
-ARQUIVO_LOG = "recon_log.json"
-PAUSA_SEGUNDOS = 3
-
-log = []
-clicados = set()
+PROFUNDIDADE_MAXIMA = 2
+CLIQUES_MAXIMOS = 25
 
 
-def registrar(tipo, **info):
-    registro = {"tipo": tipo, **info}
-    log.append(registro)
-    resumo = " | ".join(str(v) for v in info.values())
-    print(f"[{tipo}] {resumo}")
-    with open(ARQUIVO_LOG, "w", encoding="utf-8") as f:
+def extrair_botoes(msg):
+    """Retorna [{'text': str, 'data': str}] — só botões inline (com callback)."""
+    resultado = []
+    if msg is None or not getattr(msg, "buttons", None):
+        return resultado
+    for linha in msg.buttons:
+        for b in linha:
+            data = getattr(b, "data", None)
+            if data is None:
+                continue
+            resultado.append({
+                "text": getattr(b, "text", ""),
+                "data": data.decode("utf-8", "replace") if isinstance(data, bytes) else str(data),
+            })
+    return resultado
+
+
+def resumo(msg):
+    """Retrato de uma mensagem do bot para os logs."""
+    if msg is None:
+        return "(sem resposta)"
+    return {
+        "texto": (msg.text or "")[:800],
+        "botoes": extrair_botoes(msg),
+    }
+
+
+async def recon(client, bot):
+    os.makedirs(LOG_DIR, exist_ok=True)
+    log = {"acoes": [], "callbacks_unicos": {}}
+    vistos = set()
+    cliques = 0
+
+    async def explorar(msg, caminho, profundidade):
+        nonlocal cliques
+        if msg.id in vistos or cliques >= CLIQUES_MAXIMOS:
+            return
+        vistos.add(msg.id)
+        for botao in extrair_botoes(msg):
+            if cliques >= CLIQUES_MAXIMOS:
+                break
+            data = botao["data"]
+            acao = {
+                "acao": caminho + [botao["text"]],
+                "callback": data,
+                "msg_id_origem": msg.id,
+                "respostas": [],
+                "erro": None,
+            }
+            log["callbacks_unicos"].setdefault(data, {
+                "msg_ids": [],
+                "acoes": [],
+            })
+            if msg.id not in log["callbacks_unicos"][data]["msg_ids"]:
+                log["callbacks_unicos"][data]["msg_ids"].append(msg.id)
+            log["callbacks_unicos"][data]["acoes"].append(" > ".join(acao["acao"]))
+
+            cliques += 1
+            print(f"[recon] clique {cliques}/{CLIQUES_MAXIMOS}: {' > '.join(acao['acao'])}")
+            try:
+                await client(GetBotCallbackAnswerRequest(
+                    peer=bot, msg_id=msg.id, data=data.encode()))
+            except Exception as e:
+                acao["erro"] = f"{type(e).__name__}: {str(e)[:300]}"
+            await asyncio.sleep(ESPERA_SEGUNDOS)
+
+            recentes = await client.get_messages(bot, limit=10)
+            for m in recentes:
+                if m.id <= msg.id:
+                    continue
+                acao["respostas"].append(resumo(m))
+                if profundidade < PROFUNDIDADE_MAXIMA:
+                    await explorar(m, acao["acao"], profundidade + 1)
+            log["acoes"].append(acao)
+
+    # /start
+    enviado = await client.send_message(bot, "/start")
+    await asyncio.sleep(ESPERA_SEGUNDOS)
+    recentes = await client.get_messages(bot, limit=10)
+    iniciais = [m for m in recentes if m.id > enviado.id]
+    if not iniciais:
+        await asyncio.sleep(ESPERA_SEGUNDOS)
+        recentes = await client.get_messages(bot, limit=10)
+        iniciais = [m for m in recentes if m.id > enviado.id]
+
+    log["menu_inicial"] = [resumo(m) for m in iniciais]
+    for m in iniciais:
+        await explorar(m, ["/start"], 1)
+    log["cliques_totais"] = cliques
+
+    with open(os.path.join(LOG_DIR, "recon_log.json"), "w", encoding="utf-8") as f:
         json.dump(log, f, ensure_ascii=False, indent=2)
-
-
-def resumo_texto(msg):
-    return (msg.message or "(sem texto)")[:300].replace("\n", " / ")
-
-
-def hash_mensagem(msg):
-    alvo = (msg.message or "") + repr(sorted(str(b) for linha in (msg.buttons or []) for b in linha))
-    return hashlib.md5(alvo.encode("utf-8", errors="replace")).hexdigest()
-
-
-def listar_botoes(msg):
-    if not msg or not getattr(msg, "buttons", None):
-        return []
-    return [botao for linha in msg.buttons for botao in linha]
-
-
-async def main():
-    checar_config()
-    vistos = {}  # msg.id -> hash atual do conteudo
-
-    async with TelegramClient(SESSION_NAME, API_ID, API_HASH) as client:
-        async def ultimas_mensagens():
-            return await client.get_messages(BOT_USERNAME, limit=10)
-
-        print(f"Iniciando recon de {BOT_USERNAME}... (Ctrl+C para parar)")
-
-        registrar("acao", detalhe="enviado /start")
-        await client.send_message(BOT_USERNAME, "/start")
-        await asyncio.sleep(PAUSA_SEGUNDOS + 1)
-
-        fila = []  # (msg_id, profundidade, caminho)
-        for m in await ultimas_mensagens():
-            if m.id not in vistos:
-                vistos[m.id] = hash_mensagem(m)
-                registrar("mensagem", id=m.id, texto=resumo_texto(m))
-                if listar_botoes(m):
-                    fila.append((m.id, 0, ["/start"]))
-
-        while fila:
-            msg_id, prof, caminho = fila.pop(0)
-            msg = await client.get_messages(BOT_USERNAME, ids=msg_id)
-            for botao in listar_botoes(msg):
-                data = None
-                if botao.data:
-                    data = botao.data.decode("utf-8", errors="replace")
-                nome = botao.text or botao.url or "(sem rotulo)"
-                registrar(
-                    "botao",
-                    caminho=" -> ".join(caminho + [nome]),
-                    callback=data,
-                    url=botao.url,
-                    msg_id=msg_id,
-                )
-
-                if data is None or (msg_id, data) in clicados or prof >= LIMITE_PROFUNDIDADE:
-                    continue
-
-                clicados.add((msg_id, data))
-                try:
-                    await botao.click()
-                except Exception as erro:
-                    registrar("erro_clique", botao=nome, erro=str(erro)[:200])
-                    continue
-
-                await asyncio.sleep(PAUSA_SEGUNDOS)
-
-                # respostas novas (mensagens criadas depois do clique)
-                for m in await ultimas_mensagens():
-                    if m.id not in vistos:
-                        vistos[m.id] = hash_mensagem(m)
-                        registrar("resposta", id=m.id, texto=resumo_texto(m))
-                        if listar_botoes(m):
-                            fila.append((m.id, prof + 1, caminho + [nome]))
-
-                # edicao da mensagem clicada (conteudo trocado no lugar)
-                depois = await client.get_messages(BOT_USERNAME, ids=msg_id)
-                if depois and hash_mensagem(depois) != vistos[msg_id]:
-                    vistos[msg_id] = hash_mensagem(depois)
-                    registrar("mensagem_editada", id=msg_id, texto=resumo_texto(depois))
-
-        print(f"\nRecon concluido. Log completo salvo em {ARQUIVO_LOG}.")
-        print("Revise principalmente:")
-        print('  - entradas "[botao]" com "callback": procure por callbacks de')
-        print("    compra (buy/comprar/produto/BLACK) e de confirmacao de pagamento')
-        print("  - o campo "msg_id" junto do callback: voce usa isso no exploit.py')
-
-
-if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        print("\nInterrompido. O que ja foi coletado esta no recon_log.json.")
+    print(f"[recon] pronto: {cliques} cliques, "
+          f"{len(log['callbacks_unicos'])} callbacks únicos -> logs/recon_log.json")
+    return log

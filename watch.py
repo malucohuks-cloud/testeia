@@ -5,6 +5,7 @@ Observa o bot por um tempo e arquiva TODA mensagem nova que ele mandar
 em entregas/ — inclusive o produto, se alguma manipulação passar.
 """
 import asyncio
+import json
 import os
 import time
 from datetime import datetime

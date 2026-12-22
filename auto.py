@@ -37,6 +37,15 @@ def montar_relatorio(r, p, e, d):
     partes.append("RELATÓRIO AUTOMÁTICO — @MagicStorePr3mium_bot\n\n")
     partes.append(_trecho("CALLBACKS ÚNICOS (recon)", r.get("callbacks_unicos", {})))
     partes.append(_trecho("MENU INICIAL", r.get("menu_inicial", [])))
+    estados = []
+    for est in r.get("estados", []):
+        estados.append({
+            "caminho": " > ".join(est.get("caminho") or []) or "/start (menu)",
+            "texto": ((est.get("estado") or {}).get("texto") or "")[:600],
+            "botoes": (est.get("estado") or {}).get("botoes") or [],
+            "erro": est.get("erro"),
+        })
+    partes.append(_trecho("MENUS EXPLORADOS (recon v3)", estados, limite=6000))
     pix_falhas = []
     for t in p:
         for resp in t.get("respostas", []):
@@ -60,11 +69,7 @@ async def main():
     try:
         r = await recon(client, bot)
         p = await testar_pix(client, bot)
-        acoes = [
-            (a["callback"], a["msg_id_origem"], a["acao"])
-            for a in r.get("acoes", [])
-        ]
-        e = await explorar_vulns(client, bot, acoes)
+        e = await explorar_vulns(client, bot, r)
         d = await vigiar(client, bot, duracao=120)
         relatorio = montar_relatorio(r, p, e, d)
         with open("relatorio.txt", "w", encoding="utf-8") as f:

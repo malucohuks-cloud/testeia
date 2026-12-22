@@ -1,31 +1,35 @@
 """
-Recon v2 — navegação por CLIQUES em botões inline (usado pelo auto.py).
+Recon v3 — navegação por cliques com "replay" (usado pelo auto.py).
 
-Descoberta da rodada 1: esse bot responde aos cliques EDITANDO a
-mensagem de origem (o menu em si), não enviando mensagens novas. A
-versão anterior só registrava mensagens novas — via "nada" mesmo quando
-o menu tinha mudado de verdade. O v2, após cada clique:
+Descoberta da rodada 2: o bot EDITA a mensagem do menu a cada clique. O
+teclado inline daquela mensagem é SUBSTITUÍDO pelo teclado do menu novo
+— os botões "irmãos" deixam de existir. Clicar neles então falha com
+"DataInvalidError: Encrypted data invalid". Foi por isso que, na rodada
+2, só funcionou o 1º clique de cada ramo.
 
-  1. re-busca a mensagem de origem e registra o NOVO texto e os NOVOS
-     botões (o estado real do menu após o clique);
-  2. também busca mensagens novas (alertas, QRs, entregas etc.);
-  3. segue clicando nos botões do menu editado, com guarda contra loops
-     (mesma mensagem + mesmo callback nunca clica 2x);
-  4. repete cliques que falharem (timeout / "encrypted data invalid"
-     costumam ser transitórios e resolver na 2ª tentativa).
+Correção v3: cada ramo é explorado a partir de uma mensagem NOVA
+(/start novo, novo msg_id) e o caminho inteiro é reclicado do zero.
+Assim todo clique é sempre feito sobre um teclado válido.
 
-Limites de segurança: no máximo 30 cliques no total.
+Extra: a espera fixa de 20s virou espera "inteligente" — consulta a
+mensagem a cada 2s e segue assim que o bot responder (ou desiste ao
+chegar no limite de ESPERA_SEGUNDOS).
+
+Limites: 80 cliques no total, profundidade 3, estado repetido não desce
+(evita loop de « volta).
 """
 import asyncio
 import json
 import os
+import time
 
 from telethon.tl.functions.messages import GetBotCallbackAnswerRequest
 
 from config import LOG_DIR, ESPERA_SEGUNDOS
 
-CLIQUES_MAXIMOS = 30
-TENTATIVAS_POR_CLIQUE = 3
+CLIQUES_MAXIMOS = 80
+PROFUNDIDADE_MAXIMA = 3
+INTERVALO_POLL = 2.0
 
 
 def extrair_botoes(msg):
@@ -48,11 +52,18 @@ def extrair_botoes(msg):
 def resumo(msg):
     """Retrato de uma mensagem do bot para os logs."""
     if msg is None:
-        return "(sem resposta)"
+        return None
     return {
         "texto": (msg.text or "")[:800],
         "botoes": extrair_botoes(msg),
     }
+
+
+def chave(msg):
+    """Assinatura do estado (texto completo + callbacks) p/ detectar mudança."""
+    if msg is None:
+        return None
+    return ((msg.text or ""), tuple(b["data"] for b in extrair_botoes(msg)))
 
 
 async def pegar_msg(client, bot, msg_id):
@@ -64,107 +75,116 @@ async def pegar_msg(client, bot, msg_id):
 
 
 async def clicar(client, bot, msg_id, data):
-    """Clica num botão inline, repetindo se der erro transitório."""
-    ultimo_erro = None
-    for tentativa in range(TENTATIVAS_POR_CLIQUE):
-        try:
-            await client(GetBotCallbackAnswerRequest(
-                peer=bot, msg_id=msg_id, data=data.encode()))
-            return None
-        except Exception as e:
-            ultimo_erro = e
-            if tentativa < TENTATIVAS_POR_CLIQUE - 1:
-                await asyncio.sleep(3)
-    return f"{type(ultimo_erro).__name__}: {str(ultimo_erro)[:300]}"
+    """Clica num botão inline. Retorna texto de erro ou None."""
+    try:
+        await client(GetBotCallbackAnswerRequest(
+            peer=bot, msg_id=msg_id, data=data.encode()))
+        return None
+    except Exception as e:
+        return f"{type(e).__name__}: {str(e)[:300]}"
+
+
+async def aguardar_mudanca(client, bot, msg_id, antes, timeout):
+    """Espera a mensagem mudar (poll a cada 2s). Retorna a mensagem atual."""
+    fim = time.time() + timeout
+    while time.time() < fim:
+        await asyncio.sleep(INTERVALO_POLL)
+        atual = await pegar_msg(client, bot, msg_id)
+        if atual is not None and chave(atual) != antes:
+            return atual
+    return await pegar_msg(client, bot, msg_id)
+
+
+async def mandar_start(client, bot):
+    """Envia /start e devolve a mensagem fresca do menu (a que tem botões)."""
+    enviado = await client.send_message(bot, "/start")
+    fim = time.time() + ESPERA_SEGUNDOS
+    while time.time() < fim:
+        await asyncio.sleep(INTERVALO_POLL)
+        ms = await client.get_messages(bot, limit=10)
+        com_botoes = [m for m in ms if m.id > enviado.id and extrair_botoes(m)]
+        if com_botoes:
+            return com_botoes[-1]
+    return None
 
 
 async def recon(client, bot):
     os.makedirs(LOG_DIR, exist_ok=True)
-    log = {"acoes": [], "callbacks_unicos": {}, "menu_inicial": []}
+    log = {
+        "estados": [],
+        "callbacks_unicos": {},
+        "menu_inicial": [],
+        "cliques_totais": 0,
+        "erros": [],
+    }
+
+    fila = [()]      # caminhos (tuplas de callback) ainda a explorar
+    vistos = set()   # caminhos já explorados
+    assinaturas = {} # assinatura do estado -> 1º caminho que o produziu
     cliques = 0
-    vistos = set()  # (msg_id, callback) já clicados — evita loop de menus
 
-    recentes = await client.get_messages(bot, limit=20)
-    ultima_id_nova = recentes[0].id if recentes else 0
+    while fila and cliques < CLIQUES_MAXIMOS:
+        caminho = fila.pop(0)
+        if caminho in vistos:
+            continue
+        vistos.add(caminho)
 
-    async def capturar_novas():
-        nonlocal ultima_id_nova
-        ms = await client.get_messages(bot, limit=15)
-        novas = [m for m in ms if m.id > ultima_id_nova]
-        if novas:
-            ultima_id_nova = max(ultima_id_nova, novas[0].id)
-        return novas
+        msg = await mandar_start(client, bot)
+        if msg is None:
+            log["erros"].append(f"/start sem resposta (caminho {list(caminho)})")
+            break
+        if not caminho:
+            log["menu_inicial"] = [resumo(msg)]
 
-    async def processar(msg, caminho, profundidade):
-        nonlocal cliques
-        if msg is None or profundidade > 6:
-            return
-        for botao in extrair_botoes(msg):
-            if cliques >= CLIQUES_MAXIMOS or profundidade > 6:
-                return
-            data = botao["data"]
-            chave = (msg.id, data)
-            if chave in vistos:
-                continue
-            vistos.add(chave)
+        atual = msg
+        antes = chave(atual)
+        erro_ultimo = None
+        for data in caminho:
+            if cliques >= CLIQUES_MAXIMOS:
+                break
             cliques += 1
+            erro_ultimo = await clicar(client, bot, atual.id, data)
+            novo = await aguardar_mudanca(client, bot, atual.id, antes, ESPERA_SEGUNDOS)
+            if novo is None:
+                erro_ultimo = erro_ultimo or "mensagem sumiu após o clique"
+                atual = None
+                break
+            atual = novo
+            antes = chave(atual)
 
-            acao = {
-                "acao": caminho + [botao["text"]],
-                "callback": data,
-                "msg_id_origem": msg.id,
-                "erro": None,
-                "estado_antes": resumo(msg),
-                "mensagens_novas": [],
-                "estado_apos": None,
-            }
-            log["callbacks_unicos"].setdefault(data, {"msg_ids": [], "acoes": []})
-            if msg.id not in log["callbacks_unicos"][data]["msg_ids"]:
-                log["callbacks_unicos"][data]["msg_ids"].append(msg.id)
-            log["callbacks_unicos"][data]["acoes"].append(" > ".join(acao["acao"]))
+        rotulo = " > ".join(caminho) if caminho else "/start (menu inicial)"
+        print(f"[recon] {rotulo}")
 
-            print(f"[recon] clique {cliques}/{CLIQUES_MAXIMOS}: {' > '.join(acao['acao'])}")
-            erro = await clicar(client, bot, msg.id, data)
-            if erro:
-                acao["erro"] = erro
-            await asyncio.sleep(ESPERA_SEGUNDOS)
+        log["estados"].append({
+            "caminho": list(caminho),
+            "estado": resumo(atual),
+            "erro": erro_ultimo,
+        })
+        for data in caminho:
+            entrada = log["callbacks_unicos"].setdefault(data, {"acoes": []})
+            if rotulo not in entrada["acoes"]:
+                entrada["acoes"].append(rotulo)
 
-            # 1) mensagens novas que o bot mandou em reação
-            novas = await capturar_novas()
-            acao["mensagens_novas"] = [resumo(m) for m in novas]
+        if atual is None:
+            continue
+        sig = chave(atual)
+        if sig in assinaturas:
+            continue  # estado repetido (ex.: « volta) — não desce
+        assinaturas[sig] = caminho
 
-            # 2) o estado da mensagem de origem APÓS o clique (menu editado)
-            atual = await pegar_msg(client, bot, msg.id)
-            acao["estado_apos"] = resumo(atual) if atual else "(mensagem sumiu)"
-            log["acoes"].append(acao)
-
-            mudou = acao["estado_apos"] != acao["estado_antes"]
-            # 3) o menu editado revelou botões novos -> continua por eles
-            if atual is not None and mudou and extrair_botoes(atual):
-                await processar(atual, acao["acao"], profundidade + 1)
-            # 4) submenus que vieram como mensagens novas
-            for m in novas:
-                if extrair_botoes(m):
-                    await processar(m, acao["acao"], profundidade + 1)
-
-    # /start -> menu inicial
-    enviado = await client.send_message(bot, "/start")
-    await asyncio.sleep(ESPERA_SEGUNDOS)
-    recentes = await client.get_messages(bot, limit=15)
-    iniciais = [m for m in recentes if m.id > enviado.id]
-    if not iniciais:
-        await asyncio.sleep(ESPERA_SEGUNDOS)
-        recentes = await client.get_messages(bot, limit=15)
-        iniciais = [m for m in recentes if m.id > enviado.id]
-
-    log["menu_inicial"] = [resumo(m) for m in iniciais]
-    if iniciais:
-        ultima_id_nova = max(ultima_id_nova, max(m.id for m in iniciais))
-        await processar(iniciais[-1], ["/start"], 1)
+        if len(caminho) < PROFUNDIDADE_MAXIMA:
+            for b in extrair_botoes(atual):
+                d = b["data"]
+                if d in caminho:
+                    continue
+                novo_caminho = caminho + (d,)
+                if novo_caminho not in vistos and novo_caminho not in fila:
+                    fila.append(novo_caminho)
 
     log["cliques_totais"] = cliques
     with open(os.path.join(LOG_DIR, "recon_log.json"), "w", encoding="utf-8") as f:
         json.dump(log, f, ensure_ascii=False, indent=2)
-    print(f"[recon] pronto: {cliques} cliques, "
-          f"{len(log['callbacks_unicos'])} callbacks únicos -> logs/recon_log.json")
+    print(f"[recon] pronto: {len(log['estados'])} estados, "
+          f"{len(log['callbacks_unicos'])} callbacks únicos, "
+          f"{cliques} cliques -> logs/recon_log.json")
     return log
